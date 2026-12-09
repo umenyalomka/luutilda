@@ -145,6 +145,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   const clamp = (x, max = 1) => Math.min(max, Math.max(0, x));
   const lag = (a, b, dt, attack, release = attack) => a + (b-a) * -Math.expm1(-dt/(b > a ? attack : release));
   const softLevel = drive => drive/(1+drive);
+  const yandexExtensionID = 'ieeghobkoaofokdjagaginjcpcjiihab';
   function createPercussionDetector(onCandidate) {
   const floor=0.000001;
   const bandState=Array.from({length:6},()=>({previous:0,mean:0,peak:0}));
@@ -780,6 +781,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
   let context, analysisInput, spectra, beatSpectra, beatBins, highFilter;
   let tabAudio=null;
+  let tabAudioAttempt=0;
+  let hasYandexExtension=false;
   let objectURL = '';
   let selected = 0;
   let currentTrack=null;
@@ -1131,8 +1134,20 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
   const timeText = seconds => Number.isFinite(seconds) ? Math.floor(seconds/60)+':'+String(Math.floor(seconds%60)).padStart(2,'0') : '0:00';
   let playheadFrame=0;
-  const trackDuration=()=>currentTrack && Number.isFinite(audio.duration) ? audio.duration : 0;
-  function refreshPosition(duration,position=scrub.matches(':active') ? Number(scrub.value) : audio.currentTime || 0) {
+  const trackDuration=()=>tabAudio ? tabAudio.yandex?.playback.duration ?? 0 :
+    (currentTrack && Number.isFinite(audio.duration) ? audio.duration : 0);
+  function playing() {
+    return tabAudio ? Boolean(tabAudio.yandex?.playback.playing) : !audio.paused && !audio.ended && !audio.error;
+  }
+  function playbackPosition() {
+    if (!tabAudio) return audio.currentTime || 0;
+    const remote=tabAudio.yandex;
+    if (!remote) return 0;
+    const {position,playing,rate}=remote.playback;
+    const elapsed=playing ? clamp((performance.now()-remote.updated)/1000,.85)*rate : 0;
+    return position+elapsed;
+  }
+  function refreshPosition(duration,position=scrub.matches(':active') ? Number(scrub.value) : playbackPosition()) {
     position=clamp(position,duration);
     if (scrub.value!==String(position)) scrub.value=position;
     scrub.style.setProperty('--progress',duration ? position/duration : 0);
@@ -1141,109 +1156,201 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   }
   function animatePlayhead() {
     playheadFrame=0;
-    if (!host.isConnected || audio.paused || audio.ended || play.disabled) return;
-    refreshPosition(trackDuration());
+    const duration=trackDuration();
+    if (!host.isConnected || !playing() || duration<=0) return;
+    refreshPosition(duration);
     playheadFrame=requestAnimationFrame(animatePlayhead);
   }
   function refreshTrackInfo() {
-    const title=tabAudio ? 'Звук вкладки' : currentTrack?.title;
-    const artistName=tabAudio ? '' : currentTrack?.artist;
-    track.textContent=title || 'Нет трека';
+    const remote=tabAudio?.yandex;
+    const title=remote ? remote.playback.title || 'Яндекс Музыка' : (tabAudio ? 'Звук вкладки' : currentTrack?.title);
+    const artistName=remote ? remote.playback.artist : (tabAudio ? '' : currentTrack?.artist);
+    const displayTitle=title || 'Нет трека';
+    if (track.textContent!==displayTitle) track.textContent=displayTitle;
+    if (artist.textContent!==(artistName || '')) artist.textContent=artistName || '';
     track.title=title || '';
-    artist.textContent=artist.title=artistName || '';
+    artist.title=artistName || '';
     artist.hidden=!artistName;
     refreshProfileStatus();
   }
   function refreshAudio() {
     const tabConnected=Boolean(tabAudio);
-    play.disabled=tabConnected || !currentTrack || Boolean(audio.error);
+    const external=tabAudio?.yandex?.playback;
+    play.disabled=tabConnected ? !external?.canToggle : !currentTrack || Boolean(audio.error);
     stop.disabled=play.disabled && !tabConnected;
     const index=tracks.indexOf(currentTrack);
-    prev.disabled=tabConnected || index<=0;
-    next.disabled=tabConnected || index<0 || index>=tracks.length-1;
-    const label=audio.paused || audio.ended ? 'Играть' : 'Пауза';
+    prev.disabled=tabConnected ? !external?.canPrevious : index<=0;
+    next.disabled=tabConnected ? !external?.canNext : index<0 || index>=tracks.length-1;
+    const label=playing() ? 'Пауза' : 'Играть';
     play.setAttribute('aria-label',label);
     play.title=label;
     const duration=trackDuration();
-    scrub.disabled=play.disabled || duration<=0;
+    scrub.disabled=duration<=0 || (tabConnected ? !external?.canSeek : play.disabled);
     scrub.max=duration || 1;
     refreshPosition(duration);
-    if (play.disabled || audio.paused || audio.ended) {
+    if (!playing() || duration<=0) {
       if (playheadFrame) cancelAnimationFrame(playheadFrame);
       playheadFrame=0;
     } else if (!playheadFrame) playheadFrame=requestAnimationFrame(animatePlayhead);
   }
   function refreshTabAudio() {
+    const label=tabAudio?.yandex ? 'Отключить Яндекс Музыку' : tabAudio ? 'Отключить звук вкладки' :
+      hasYandexExtension ? 'Подключить Яндекс Музыку' : 'Подключить звук вкладки';
     tabAudioToggle.setAttribute('aria-pressed',String(Boolean(tabAudio)));
-    tabAudioToggle.title=tabAudio ? 'Отключить звук вкладки' : 'Подключить звук вкладки';
+    tabAudioToggle.setAttribute('aria-label',label);
+    tabAudioToggle.title=!tabAudio && hasYandexExtension ? label+' · Shift + клик для другого источника' : label;
     refreshTrackInfo();
     refreshAudio();
   }
+  function detectYandexExtension() {
+    const runtime=window.chrome?.runtime;
+    if (!runtime?.sendMessage) return;
+    runtime.sendMessage(yandexExtensionID,{type:'luu-yandex-available'},response=>{
+      const available=Boolean(!runtime.lastError && response?.available);
+      if (!host.isConnected || available===hasYandexExtension) return;
+      hasYandexExtension=available;
+      refreshTabAudio();
+    });
+  }
+  function acceptYandexPlayback(remote,playback) {
+    if (!playback || !Number.isFinite(playback.position) || !Number.isFinite(playback.duration)) return;
+    const previous=remote.playback;
+    if (previous.position!==playback.position || previous.playing!==playback.playing ||
+        previous.title!==playback.title || previous.rate!==playback.rate) remote.updated=performance.now();
+    remote.playback=playback;
+    if (tabAudio?.yandex===remote) {
+      refreshTrackInfo();
+      refreshAudio();
+    }
+  }
+  function waitForYandexAudio(remote) {
+    return new Promise((resolve,reject)=>{
+      const runtime=window.chrome.runtime;
+      const port=runtime.connect(yandexExtensionID,{name:'luu-yandex'});
+      remote.port=port;
+      const unavailable='Расширение LUU недоступно. Проверьте его в Chrome и обновите страницу.';
+      const fail=message=>{
+        if (remote.closed) return;
+        remote.closed=message;
+        clearTimeout(timeout);
+        reject(new Error(message));
+        if (tabAudio?.yandex===remote) {
+          stopTabAudio();
+          status.textContent=message;
+        }
+      };
+      const timeout=setTimeout(()=>fail(unavailable),5000);
+      port.onDisconnect.addListener(()=>{
+        void runtime.lastError;
+        fail(unavailable);
+      });
+      port.onMessage.addListener(message=>{
+        if (remote.closed) return;
+        if (message?.type==='state') acceptYandexPlayback(remote,message.playback);
+        if (message?.type==='notice' && tabAudio?.yandex===remote) status.textContent=message.message;
+        if (message?.type==='closed') fail(message.message || unavailable);
+        if (message?.type==='audio' && typeof message.id==='string') {
+          clearTimeout(timeout);
+          resolve(message.id);
+        }
+      });
+      port.postMessage({type:'capture'});
+    });
+  }
   function stopTabAudio() {
+    tabAudioAttempt++;
     if (!tabAudio) return;
-    const {stream,source}=tabAudio;
+    const {stream,source,yandex}=tabAudio;
     tabAudio=null;
     source.disconnect();
     for (const track of stream.getTracks()) track.stop();
-    window.removeEventListener('pagehide',stopTabAudio);
+    yandex?.port.disconnect();
+    status.textContent='';
     resetPlaybackAnalysis();
     refreshTabAudio();
   }
-  async function connectTabAudio() {
+  async function connectTabAudio(useYandex) {
     const mediaDevices=window.navigator?.mediaDevices;
-    if (!mediaDevices?.getDisplayMedia) {
+    if (!(useYandex ? mediaDevices?.getUserMedia : mediaDevices?.getDisplayMedia)) {
       status.textContent='Для звука вкладки откройте LUU в Chrome на компьютере.';
       return;
     }
+    const attempt=++tabAudioAttempt;
+    const remote=useYandex ? {port:null,playback:{position:0,duration:0,rate:1,playing:false},updated:performance.now()} : null;
     tabAudioToggle.disabled=true;
     status.textContent='';
     let stream;
     try {
       initializeAudio();
       const resumed=context.resume().then(()=>true,()=>false);
-      const options={
-        video:{displaySurface:'browser'}, audio:{suppressLocalAudioPlayback:false},
-        selfBrowserSurface:'exclude', monitorTypeSurfaces:'exclude',
-        systemAudio:'exclude', windowAudio:'exclude', surfaceSwitching:'exclude'
-      };
-      if (typeof window.CaptureController?.prototype?.setFocusBehavior==='function') {
-        options.controller=new window.CaptureController();
-        options.controller.setFocusBehavior('focus-capturing-application');
+      if (remote) {
+        const id=await waitForYandexAudio(remote);
+        if (!host.isConnected || attempt!==tabAudioAttempt) return;
+        stream=await mediaDevices.getUserMedia({
+          video:false,
+          audio:{mandatory:{chromeMediaSource:'tab',chromeMediaSourceId:id}}
+        });
+      } else {
+        const options={
+          video:{displaySurface:'browser'}, audio:{suppressLocalAudioPlayback:false},
+          selfBrowserSurface:'exclude', monitorTypeSurfaces:'exclude',
+          systemAudio:'exclude', windowAudio:'exclude', surfaceSwitching:'exclude'
+        };
+        if (typeof window.CaptureController?.prototype?.setFocusBehavior==='function') {
+          options.controller=new window.CaptureController();
+          options.controller.setFocusBehavior('focus-capturing-application');
+        }
+        stream=await mediaDevices.getDisplayMedia(options);
+        if (!host.isConnected || attempt!==tabAudioAttempt) return;
+        const [video]=stream.getVideoTracks();
+        if (video?.getSettings().displaySurface!=='browser' || !stream.getAudioTracks().length) {
+          status.textContent='Выберите вкладку Chrome и включите «Поделиться звуком вкладки».';
+          return;
+        }
+        // The fallback chooser requires a video track. The analyser only uses audio.
+        video.enabled=false;
       }
-      stream=await mediaDevices.getDisplayMedia(options);
-      if (!host.isConnected) return;
-      const [videoTrack]=stream.getVideoTracks();
-      const [track]=stream.getAudioTracks();
-      if (videoTrack?.getSettings().displaySurface!=='browser' || !track) {
-        status.textContent='Выберите вкладку Chrome и включите «Поделиться звуком вкладки».';
-        return;
-      }
+      const [audioTrack]=stream.getAudioTracks();
       if (!await resumed) throw new Error('Web Audio API недоступен.');
-      if (!host.isConnected || track.readyState==='ended' || videoTrack.readyState==='ended') return;
-      // The chooser requires a video track. The analyser consumes only audio.
-      videoTrack.enabled=false;
+      if (!host.isConnected || attempt!==tabAudioAttempt) return;
+      if (remote?.closed || !audioTrack || stream.getTracks().some(track=>track.readyState==='ended')) throw new Error('Аудиопоток недоступен.');
       const source=context.createMediaStreamSource(stream);
       source.connect(analysisInput);
+      if (remote) source.connect(context.destination);
       audio.pause();
-      tabAudio={stream,source,track};
+      tabAudio={stream,source,track:audioTrack,yandex:remote};
       const onEnded=()=>{if (tabAudio?.stream===stream) stopTabAudio();};
       for (const track of stream.getTracks()) track.addEventListener('ended',onEnded,{once:true});
-      window.addEventListener('pagehide',stopTabAudio,{once:true});
       resetPlaybackAnalysis();
       refreshTabAudio();
     } catch (error) {
-      if (host.isConnected && error.name!=='NotAllowedError' && error.name!=='AbortError') {
-        status.textContent='Не удалось подключить звук вкладки. Повторите в Chrome на компьютере.';
+      if (host.isConnected && attempt===tabAudioAttempt) {
+        if (remote) status.textContent=remote.closed || 'Не удалось подключить Яндекс Музыку. Нажмите значок LUU на её вкладке ещё раз.';
+        else if (error.name!=='NotAllowedError' && error.name!=='AbortError') {
+          status.textContent='Не удалось подключить звук вкладки. Повторите в Chrome на компьютере.';
+        }
       }
     } finally {
-      if (stream && stream!==tabAudio?.stream) for (const track of stream.getTracks()) track.stop();
+      if (stream!==tabAudio?.stream || !tabAudio) {
+        if (stream) for (const track of stream.getTracks()) track.stop();
+        remote?.port?.disconnect();
+      }
       tabAudioToggle.disabled=false;
     }
   }
-  tabAudioToggle.addEventListener('click',()=>{
+  tabAudioToggle.addEventListener('click',event=>{
     if (tabAudio) stopTabAudio();
-    else if (!tabAudioToggle.disabled) void connectTabAudio();
+    else if (!tabAudioToggle.disabled) void connectTabAudio(hasYandexExtension && !event.shiftKey);
   });
+  window.addEventListener('pagehide',stopTabAudio);
+  window.addEventListener('focus',detectYandexExtension);
+  detectYandexExtension();
+  function sendYandexCommand(action,position) {
+    const remote=tabAudio?.yandex;
+    if (!remote) return;
+    status.textContent='';
+    remote.port.postMessage({type:'command',action,position});
+  }
   async function playTrack(token=selected) {
     if (!currentTrack) return;
     stopTabAudio();
@@ -1382,15 +1489,22 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     if (files.length) addTracks(files);
   });
   play.addEventListener('click',()=>{
-    if (audio.paused || audio.ended) void playTrack();
+    if (tabAudio?.yandex) sendYandexCommand('toggle');
+    else if (audio.paused || audio.ended) void playTrack();
     else audio.pause();
   });
   function skip(offset,autoplay) {
     const item=tracks[tracks.indexOf(currentTrack)+offset];
     if (currentTrack && item) setTrack(item,autoplay);
   }
-  prev.addEventListener('click',()=>skip(-1,!audio.paused && !audio.ended));
-  next.addEventListener('click',()=>skip(1,!audio.paused && !audio.ended));
+  prev.addEventListener('click',()=>{
+    if (tabAudio?.yandex) sendYandexCommand('previous');
+    else skip(-1,!audio.paused && !audio.ended);
+  });
+  next.addEventListener('click',()=>{
+    if (tabAudio?.yandex) sendYandexCommand('next');
+    else skip(1,!audio.paused && !audio.ended);
+  });
   stop.addEventListener('click',()=>{
     if (tabAudio) {
       stopTabAudio();
@@ -1404,9 +1518,17 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     const duration=trackDuration();
     if (duration>0) {
       const position=Number(scrub.value);
-      audio.currentTime=position;
+      if (!tabAudio) audio.currentTime=position;
       refreshPosition(duration,position);
     }
+  });
+  scrub.addEventListener('change',()=>{
+    const remote=tabAudio?.yandex;
+    if (!remote?.playback.canSeek) return;
+    const position=clamp(Number(scrub.value),remote.playback.duration);
+    remote.playback.position=position;
+    remote.updated=performance.now();
+    sendYandexCommand('seek',position);
   });
   audio.addEventListener('seeking',()=>{ if (!tabAudio) resetPlaybackAnalysis(); });
   audio.addEventListener('ended',()=>{ if (!tabAudio && audio.ended) skip(1,true); });
